@@ -1,8 +1,8 @@
 {
   "id": "io.github.choningodev.perfectaudio",
   "name": "Perfect Audio",
-  "version": "1.0.4",
-  "versionCode": 5,
+  "version": "1.0.5",
+  "versionCode": 6,
   "apiVersion": 1,
   "author": "choningo_dev",
   "homepage": "https://github.com/choningo/perfect-audio-orpheon-extension",
@@ -16,6 +16,7 @@
     { "name": "download.source", "why": "Provides verified FLAC and AAC tracks for offline downloads" },
     { "name": "settings.page", "why": "Configures quality tiers and custom provider URLs" },
     { "name": "storage", "why": "Caches ISRC matches and provider cooldowns locally" },
+    { "name": "notify", "why": "Alerts when your Monochrome session token expires" },
     { "name": "network", "hosts": ["*"], "why": "Connects to configured audio providers and custom bridge URLs" }
   ],
   "settings": [
@@ -43,6 +44,20 @@
       "type": "toggle",
       "label": "Strict lossless only",
       "description": "Disable 320k AAC/MP3 fallback when FLAC is unavailable",
+      "default": false
+    },
+    {
+      "key": "source_order",
+      "type": "text",
+      "label": "Source priority order",
+      "description": "Comma-separated order: subsonic, meting, monochrome, qobuz_bridge, jiosaavn, qqmusic, piped (omitted sources are skipped)",
+      "default": "subsonic, meting, monochrome, qobuz_bridge, jiosaavn, qqmusic, piped"
+    },
+    {
+      "key": "race_lossless",
+      "type": "toggle",
+      "label": "Race lossless sources in parallel",
+      "description": "ON: race active lossless sources together for speed. OFF: follow Source priority order strictly one by one",
       "default": false
     },
     {

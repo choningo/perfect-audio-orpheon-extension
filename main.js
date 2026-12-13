@@ -7,13 +7,15 @@
   // ===== BEGIN src/00-config-budget.js =====
 // 00-config-budget.js — Settings, hook deadline budgets, persistent cooldowns & short-TTL cache
 
-PA.VERSION = '1.0.2';
+PA.VERSION = '1.0.5';
 PA.USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 PA.DEFAULTS = {
   playback_quality: 'CD FLAC',
   download_quality: 'CD FLAC',
   strict_lossless: false,
+  source_order: 'subsonic, meting, monochrome, qobuz_bridge, jiosaavn, qqmusic, piped',
+  race_lossless: false,
   monochrome_urls: '',
   monochrome_session: '',
   qobuz_bridge_urls: '',
@@ -84,6 +86,42 @@ PA.config = {
     return PA.config.getBool('strict_lossless', false);
   },
 
+  getSourceOrder: function () {
+    var ALIASES = {
+      subsonic: 'subsonic',
+      navidrome: 'subsonic',
+      meting: 'meting',
+      netease: 'meting',
+      monochrome: 'monochrome',
+      hifi: 'monochrome',
+      qobuz_bridge: 'qobuz_bridge',
+      qobuz: 'qobuz_bridge',
+      jiosaavn: 'jiosaavn',
+      saavn: 'jiosaavn',
+      qqmusic: 'qqmusic',
+      qq: 'qqmusic',
+      piped: 'piped',
+      invidious: 'piped',
+      youtube: 'piped'
+    };
+    var raw = String(PA.config.get('source_order', PA.DEFAULTS.source_order) || '');
+    var parts = raw.split(/[\s,;>]+/);
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < parts.length; i++) {
+      var token = parts[i].trim().toLowerCase().replace(/-/g, '_');
+      var key = ALIASES[token];
+      if (key && !seen[key]) {
+        seen[key] = true;
+        out.push(key);
+      }
+    }
+    if (!out.length) {
+      return ['subsonic', 'meting', 'monochrome', 'qobuz_bridge', 'jiosaavn', 'qqmusic', 'piped'];
+    }
+    return out;
+  },
+
   hasFeature: function (name) {
     try {
       return typeof myspoti !== 'undefined' && Array.isArray(myspoti.features) && myspoti.features.indexOf(name) >= 0;
@@ -98,6 +136,16 @@ PA.config = {
         myspoti.log('[PerfectAudio] ' + String(msg));
       }
     } catch (_e) {}
+  },
+
+  notify: function (msg) {
+    try {
+      if (typeof myspoti !== 'undefined' && typeof myspoti.notify === 'function') {
+        myspoti.notify(String(msg || '').slice(0, 195));
+        return true;
+      }
+    } catch (_e) {}
+    return false;
   }
 };
 
@@ -1384,20 +1432,52 @@ PA.providers.monochrome = (function () {
   var TIER = 'lossless';
   var COOLDOWN_MS = 300000;
 
-  function getSessionToken() {
+  function parseSessionInfo() {
     var raw = String(PA.config.get('monochrome_session', PA.DEFAULTS.monochrome_session) || '').trim();
-    if (!raw) return '';
+    if (!raw) return { token: '', expiresAtMs: 0 };
     // Accept pasted JSON {"session":"...","expires":...} from localStorage
     if (raw.charAt(0) === '{') {
       try {
         var parsed = JSON.parse(raw);
-        if (parsed && parsed.session) return String(parsed.session).trim();
+        if (parsed && parsed.session) {
+          var exp = Number(parsed.expires || parsed.expiresAt || parsed.exp || 0);
+          if (exp > 0 && exp < 100000000000) exp = exp * 1000;
+          return { token: String(parsed.session).trim(), expiresAtMs: exp };
+        }
       } catch (_e) {}
     }
     // Accept ?s=TOKEN or s=TOKEN
     var m = raw.match(/(?:^|[?&])s=([^&\s]+)/);
-    if (m) return decodeURIComponent(m[1]).trim();
-    return raw.replace(/^["']|["']$/g, '').trim();
+    if (m) return { token: decodeURIComponent(m[1]).trim(), expiresAtMs: 0 };
+    return { token: raw.replace(/^["']|["']$/g, '').trim(), expiresAtMs: 0 };
+  }
+
+  function getSessionToken() {
+    return parseSessionInfo().token;
+  }
+
+  function tokenFingerprint(token) {
+    var s = String(token || '');
+    if (s.length <= 14) return s.length + ':' + s;
+    return s.length + ':' + s.slice(0, 6) + ':' + s.slice(-6);
+  }
+
+  function isTokenExpired() {
+    var info = parseSessionInfo();
+    if (!info.token) return false;
+    if (info.expiresAtMs > 0 && Date.now() >= info.expiresAtMs) return true;
+    return !!PA.store.cacheGet('mono_expired', tokenFingerprint(info.token));
+  }
+
+  function markTokenExpired(token, reason) {
+    if (!token) return;
+    var fp = tokenFingerprint(token);
+    PA.store.cacheSet('mono_expired', fp, { reason: String(reason || 'expired'), at: Date.now() }, 86400000);
+    if (!PA.store.cacheGet('mono_notified', fp)) {
+      PA.store.cacheSet('mono_notified', fp, true, 86400000);
+      PA.config.notify('Monochrome token expired. Update it in Perfect Audio settings.');
+      PA.config.log('Monochrome session token expired (' + String(reason || 'expired') + ')');
+    }
   }
 
   function getUrls() {
@@ -1824,7 +1904,12 @@ PA.providers.monochrome = (function () {
     if (res.error === 'budget-exhausted') return null;
 
     var st = Number(res.status || 0);
-    if (st === 401 || st === 403 || st === 404 || st === 429 || st >= 500 || st === 0) {
+    if (st === 401 || st === 403) {
+      if (session) markTokenExpired(session, 'http-' + st);
+      PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(res));
+      return null;
+    }
+    if (st === 404 || st === 429 || st >= 500 || st === 0) {
       PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(res));
       return null;
     }
@@ -1861,6 +1946,20 @@ PA.providers.monochrome = (function () {
     var urls = getUrls();
     if (!urls.length) return null;
 
+    var sess = parseSessionInfo();
+    if (sess.token) {
+      if (sess.expiresAtMs > 0 && Date.now() >= sess.expiresAtMs) {
+        markTokenExpired(sess.token, 'local-expiry');
+        if (!PA.config.getUrlList('monochrome_urls', PA.DEFAULTS.monochrome_urls).length) {
+          return null;
+        }
+      } else if (PA.store.cacheGet('mono_expired', tokenFingerprint(sess.token))) {
+        if (!PA.config.getUrlList('monochrome_urls', PA.DEFAULTS.monochrome_urls).length) {
+          return null;
+        }
+      }
+    }
+
     for (var i = 0; i < urls.length; i++) {
       if (budget && budget.expired(800)) break;
       var baseUrl = urls[i];
@@ -1890,6 +1989,12 @@ PA.providers.monochrome = (function () {
   function checkHealth(budget) {
     var urls = getUrls();
     if (!urls.length) return { ok: false, detail: 'No URLs configured' };
+
+    var sess = parseSessionInfo();
+    if (sess.token && isTokenExpired()) {
+      markTokenExpired(sess.token, 'status-check');
+      return { ok: false, expired: true, detail: 'Monochrome token expired' };
+    }
 
     var allCooling = true;
     var lastDetail = 'Unreachable';
@@ -1934,6 +2039,7 @@ PA.providers.monochrome = (function () {
     name: NAME,
     tier: TIER,
     isEnabled: isEnabled,
+    isTokenExpired: isTokenExpired,
     resolve: resolve,
     checkHealth: checkHealth
   };
@@ -3430,10 +3536,6 @@ PA.providers.piped = (function () {
 PA.providers = PA.providers || {};
 
 PA.coordinator = (function () {
-  var LOSSLESS_ORDER = ['subsonic', 'meting', 'monochrome', 'qobuz_bridge'];
-  var LOSSY_ORDER = ['jiosaavn', 'qqmusic'];
-  var LAST_RESORT_ORDER = ['piped'];
-
   function getActiveProviders(keys) {
     var out = [];
     for (var i = 0; i < keys.length; i++) {
@@ -3491,10 +3593,24 @@ PA.coordinator = (function () {
     return null;
   }
 
+  function filterProvidersForQuality(orderedActive, quality, strictLossless) {
+    var wantLossless = quality !== 'high';
+    var out = [];
+    for (var i = 0; i < orderedActive.length; i++) {
+      var p = orderedActive[i];
+      var isLosslessProvider = p.tier === 'lossless';
+      if (!wantLossless && isLosslessProvider) continue;
+      if (strictLossless && wantLossless && !isLosslessProvider) continue;
+      out.push(p);
+    }
+    return out;
+  }
+
   function runAudioSource(query) {
     var track = query || {};
     var quality = PA.config.getQuality('audio-source', track);
     var strictLossless = PA.config.isStrictLossless();
+    var raceLossless = PA.config.getBool('race_lossless', false);
     var isAhead = !!track.ahead;
     var budget = PA.budget.create(isAhead ? 9500 : 13500);
     var opts = {
@@ -3509,76 +3625,73 @@ PA.coordinator = (function () {
       return laneRes ? PA.media.buildAudioResult(laneRes.meta, laneRes.providerName) : null;
     }
 
-    var losslessList = getActiveProviders(LOSSLESS_ORDER);
-    var needsIsrc = losslessList.some(function (p) { return p.key === 'monochrome' || p.key === 'qobuz_bridge'; });
+    var orderedActive = getActiveProviders(PA.config.getSourceOrder());
+    var eligible = filterProvidersForQuality(orderedActive, quality, strictLossless);
+    var needsIsrc = eligible.some(function (p) { return p.key === 'monochrome' || p.key === 'qobuz_bridge'; });
     var enriched = needsIsrc ? PA.matching.enrichTrack(track, budget) : track;
     var wantLossless = quality !== 'high';
-
-    // Stage A: Lossless providers
     var trace = [];
-    if (wantLossless && !budget.expired(1500)) {
-      if (losslessList.length > 0) {
-        // Race up to 4 lossless lanes concurrently when Orpheon supports sources.race
-        if (
-          losslessList.length > 1 &&
-          typeof myspoti !== 'undefined' &&
-          myspoti.sources &&
-          typeof myspoti.sources.race === 'function'
-        ) {
-          var lanes = losslessList.slice(0, 4).map(function (p) { return p.key; });
-          try {
-            var raced = myspoti.sources.race('audio-source', enriched, lanes);
-            if (raced && (raced.url || raced.manifest)) {
-              PA.config.log('audio-source HIT via race [' + lanes.join(',') + '] -> ' + (raced.source || raced.codec || 'audio') + ' (' + budget.elapsed() + 'ms)');
-              return raced;
-            }
-            trace.push('race(' + lanes.join(',') + ')=miss');
-          } catch (e) {
-            trace.push('race-err:' + (e && e.message ? e.message : e));
-            PA.config.log('sources.race fallback: ' + (e && e.message ? e.message : e));
+    var racedKeys = {};
+
+    // Optional parallel racing for lossless providers when enabled by user
+    if (
+      raceLossless &&
+      wantLossless &&
+      !budget.expired(1500) &&
+      typeof myspoti !== 'undefined' &&
+      myspoti.sources &&
+      typeof myspoti.sources.race === 'function'
+    ) {
+      var losslessEligible = eligible.filter(function (p) { return p.tier === 'lossless'; });
+      if (losslessEligible.length > 1) {
+        var lanes = losslessEligible.slice(0, 4).map(function (p) {
+          racedKeys[p.key] = true;
+          return p.key;
+        });
+        try {
+          var raced = myspoti.sources.race('audio-source', enriched, lanes);
+          if (raced && (raced.url || raced.manifest)) {
+            PA.config.log('audio-source HIT via race [' + lanes.join(',') + '] -> ' + (raced.source || 'audio') + ' (' + budget.elapsed() + 'ms)');
+            return raced;
           }
-        } else {
-          for (var i = 0; i < losslessList.length; i++) {
-            if (budget.expired(1200)) { trace.push(losslessList[i].key + '=budget'); break; }
-            var hit = resolveSingleLane(losslessList[i].key, enriched, opts, budget);
-            if (hit) {
-              PA.config.log('audio-source HIT ' + losslessList[i].key + ' (' + budget.elapsed() + 'ms)');
-              return PA.media.buildAudioResult(hit.meta, hit.providerName);
-            }
-            trace.push(losslessList[i].key + '=miss');
-          }
+          trace.push('race(' + lanes.join(',') + ')=miss');
+        } catch (e) {
+          trace.push('race-err:' + (e && e.message ? e.message : e));
+          PA.config.log('sources.race fallback: ' + (e && e.message ? e.message : e));
+          racedKeys = {};
         }
       }
+    }
+
+    // Strict sequential execution in user's configured source_order
+    for (var i = 0; i < eligible.length; i++) {
+      var p = eligible[i];
+      if (racedKeys[p.key]) continue;
+      if (budget.expired(1000)) { trace.push(p.key + '=budget'); break; }
+      var providerOpts = p.tier === 'lossless'
+        ? opts
+        : { mode: 'stream', quality: 'high', strictLossless: false };
+      var hit = resolveSingleLane(p.key, enriched, providerOpts, budget);
+      if (hit) {
+        PA.config.log('audio-source HIT ' + p.key + ' (' + budget.elapsed() + 'ms)');
+        return PA.media.buildAudioResult(hit.meta, hit.providerName);
+      }
+      trace.push(p.key + '=miss');
+    }
+
+    var monoExpired = !!(
+      PA.providers.monochrome &&
+      typeof PA.providers.monochrome.isTokenExpired === 'function' &&
+      PA.providers.monochrome.isTokenExpired()
+    );
+    if (monoExpired && eligible.some(function (p) { return p.key === 'monochrome'; })) {
+      PA.config.log('audio-source MISS (Monochrome token expired): ' + trace.join(', ') + ' (' + budget.elapsed() + 'ms)');
+      return makeOutcome('sign-in', 'Monochrome token expired — update it in Perfect Audio settings');
     }
 
     if (strictLossless && wantLossless) {
       PA.config.log('audio-source MISS (strict): ' + trace.join(', ') + ' (' + budget.elapsed() + 'ms)');
       return makeOutcome('quality-unavailable', 'No lossless FLAC stream found');
-    }
-
-    // Stage B: Free studio lossy fallbacks (JioSaavn -> QQ Music)
-    var lossyOpts = { mode: 'stream', quality: 'high', strictLossless: false };
-    var lossyList = getActiveProviders(LOSSY_ORDER);
-    for (var j = 0; j < lossyList.length; j++) {
-      if (budget.expired(1000)) { trace.push(lossyList[j].key + '=budget'); break; }
-      var lHit = resolveSingleLane(lossyList[j].key, enriched, lossyOpts, budget);
-      if (lHit) {
-        PA.config.log('audio-source HIT ' + lossyList[j].key + ' (' + budget.elapsed() + 'ms)');
-        return PA.media.buildAudioResult(lHit.meta, lHit.providerName);
-      }
-      trace.push(lossyList[j].key + '=miss');
-    }
-
-    // Stage C: Optional last-resort fallback (Piped / Invidious)
-    var lastList = getActiveProviders(LAST_RESORT_ORDER);
-    for (var k = 0; k < lastList.length; k++) {
-      if (budget.expired(1000)) { trace.push(lastList[k].key + '=budget'); break; }
-      var pHit = resolveSingleLane(lastList[k].key, enriched, lossyOpts, budget);
-      if (pHit) {
-        PA.config.log('audio-source HIT ' + lastList[k].key + ' (' + budget.elapsed() + 'ms)');
-        return PA.media.buildAudioResult(pHit.meta, pHit.providerName);
-      }
-      trace.push(lastList[k].key + '=miss');
     }
 
     PA.config.log('audio-source MISS: ' + trace.join(', ') + ' (' + budget.elapsed() + 'ms)');
@@ -3601,8 +3714,9 @@ PA.coordinator = (function () {
       return laneRes ? [PA.media.buildDownloadCandidate(laneRes.meta, laneRes.providerName, laneRes.isrcMatched)] : [];
     }
 
-    var losslessList = getActiveProviders(LOSSLESS_ORDER);
-    var needsIsrc = losslessList.some(function (p) { return p.key === 'monochrome' || p.key === 'qobuz_bridge'; });
+    var orderedActive = getActiveProviders(PA.config.getSourceOrder());
+    var eligible = filterProvidersForQuality(orderedActive, quality, strictLossless);
+    var needsIsrc = eligible.some(function (p) { return p.key === 'monochrome' || p.key === 'qobuz_bridge'; });
     var enriched = needsIsrc ? PA.matching.enrichTrack(track, budget) : track;
     var results = [];
     var seenUrls = {};
@@ -3615,31 +3729,19 @@ PA.coordinator = (function () {
       results.push(res);
     }
 
-    // Collect lossless candidates first (unless user explicitly requested High 320k / small)
-    if (quality !== 'high') {
-      for (var i = 0; i < losslessList.length; i++) {
-        if (budget.expired(2500)) break;
-        var res = resolveSingleLane(losslessList[i].key, enriched, opts, budget);
-        if (res) {
-          collect(res);
-          // Stop early once we have a verified 24-bit Hi-Res or 2 solid lossless options
-          if (results.length >= 2 || (quality === 'hi-res' && res.meta.bitDepth >= 24) || (quality === 'cd' && res.meta.isLossless)) {
-            break;
-          }
-        }
-      }
-    }
-
-    // Fallback to studio lossy candidates if allowed and needed
-    if (results.length === 0 && !strictLossless) {
-      var lossyOpts = { mode: 'download', quality: 'high', strictLossless: false };
-      var fallbacks = getActiveProviders(LOSSY_ORDER).concat(getActiveProviders(LAST_RESORT_ORDER));
-      for (var j = 0; j < fallbacks.length; j++) {
-        if (budget.expired(2000)) break;
-        var fRes = resolveSingleLane(fallbacks[j].key, enriched, lossyOpts, budget);
-        if (fRes) {
-          collect(fRes);
-          if (results.length >= 2) break;
+    for (var i = 0; i < eligible.length; i++) {
+      var p = eligible[i];
+      if (budget.expired(2200)) break;
+      // If we already found a verified lossless candidate, skip lossy providers
+      if (results.length > 0 && p.tier !== 'lossless') continue;
+      var providerOpts = p.tier === 'lossless'
+        ? opts
+        : { mode: 'download', quality: 'high', strictLossless: false };
+      var res = resolveSingleLane(p.key, enriched, providerOpts, budget);
+      if (res) {
+        collect(res);
+        if (results.length >= 2 || (quality === 'hi-res' && res.meta.bitDepth >= 24) || (quality === 'cd' && res.meta.isLossless)) {
+          break;
         }
       }
     }
@@ -3652,11 +3754,16 @@ PA.coordinator = (function () {
 
   function runStatus() {
     var budget = PA.budget.create(3000);
-    var allKeys = LOSSLESS_ORDER.concat(LOSSY_ORDER).concat(LAST_RESORT_ORDER);
-    var active = getActiveProviders(allKeys);
+    var active = getActiveProviders(PA.config.getSourceOrder());
     if (active.length === 0) {
       return { live: false, ok: false, state: 'inactive', detail: 'No audio providers enabled' };
     }
+
+    var monoExpired = !!(
+      PA.providers.monochrome &&
+      typeof PA.providers.monochrome.isTokenExpired === 'function' &&
+      PA.providers.monochrome.isTokenExpired()
+    );
 
     // Probe up to 2 highest-priority active providers within 3s status budget
     var healthy = [];
@@ -3671,6 +3778,13 @@ PA.coordinator = (function () {
       } else {
         healthy.push(p.name);
       }
+    }
+
+    if (monoExpired) {
+      if (healthy.length > 0) {
+        return { live: true, ok: true, state: 'degraded', detail: 'Monochrome token expired (using ' + healthy.join(', ') + ')' };
+      }
+      return { live: false, ok: false, state: 'sign-in', detail: 'Monochrome token expired — update in settings' };
     }
 
     if (healthy.length > 0) {
@@ -3712,6 +3826,8 @@ PA.coordinator = (function () {
       var key = ev && ev.key ? String(ev.key) : '';
       if (
         key === 'clear_cache' ||
+        key === 'source_order' ||
+        key === 'race_lossless' ||
         key.indexOf('_url') >= 0 ||
         key.indexOf('monochrome_') === 0 ||
         key.indexOf('subsonic_') === 0 ||
