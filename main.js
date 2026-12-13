@@ -7,7 +7,7 @@
   // ===== BEGIN src/00-config-budget.js =====
 // 00-config-budget.js — Settings, hook deadline budgets, persistent cooldowns & short-TTL cache
 
-PA.VERSION = '1.0.9';
+PA.VERSION = '1.0.10';
 PA.USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 PA.DEFAULTS = {
@@ -2076,7 +2076,11 @@ PA.providers.monochrome = (function () {
       PA.config.log('Monochrome /listen rejected: HTTP ' + st);
       return null;
     }
-    if (st === 404 || st === 429 || st >= 500 || st === 0) {
+    if (st === 404) {
+      PA.config.log('Monochrome /listen 404 (track unavailable)');
+      return null;
+    }
+    if (st === 429 || st >= 500 || st === 0) {
       PA.store.markCooldown(hostCooldownKey(baseUrl), SOFT_COOLDOWN_MS, cooldownReason(res));
       PA.config.log('Monochrome /listen failed (' + cooldownReason(res) + '); 20s cooldown');
       return null;
