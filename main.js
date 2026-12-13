@@ -15,6 +15,7 @@ PA.DEFAULTS = {
   download_quality: 'CD FLAC',
   strict_lossless: false,
   monochrome_urls: '',
+  monochrome_session: '',
   qobuz_bridge_urls: '',
   meting_urls: 'https://api.qijieya.cn/meting/',
   enable_jiosaavn: true,
@@ -1124,18 +1125,25 @@ PA.media = (function () {
     return bytesPerSec < 9500;
   }
 
+  var SHORT_PROVIDER = {
+    'Meting NetEase': 'NetEase',
+    'Qobuz Bridge': 'Qobuz'
+  };
+
   function formatSourceLabel(meta, providerName) {
     var parts = [];
     var codec = String(meta.codec || meta.format || 'audio').toUpperCase();
     if (codec === 'DASH-FLAC') codec = 'FLAC';
     parts.push(codec);
-    if (meta.bitDepth) parts.push(meta.bitDepth + '-bit');
     if (meta.sampleRate) parts.push((meta.sampleRate / 1000) + ' kHz');
-    if (providerName) parts.push(providerName);
+    if (meta.bitDepth) parts.push(meta.bitDepth + '-bit');
+    if (providerName) parts.push(SHORT_PROVIDER[providerName] || providerName);
     return parts.join(' · ').slice(0, 80);
   }
 
   function buildAudioResult(meta, providerName) {
+    // Per Orpheon API.md: `source` free text is displayed in Now Playing & "Announced by the source"
+    // ONLY when `codec`/`bitDepth`/`sampleRate` are omitted (ExoPlayer still reports actual codec/rate/bit-depth).
     var res = {
       source: formatSourceLabel(meta, providerName)
     };
@@ -1148,9 +1156,6 @@ PA.media = (function () {
     if (meta.mimeType) res.mimeType = meta.mimeType;
     if (meta.durationMs && meta.durationMs > 0) res.durationMs = meta.durationMs;
     if (meta.expiresInMs && meta.expiresInMs > 0) res.expiresInMs = meta.expiresInMs;
-    if (meta.codec) res.codec = meta.codec;
-    if (meta.bitDepth) res.bitDepth = meta.bitDepth;
-    if (meta.sampleRate) res.sampleRate = meta.sampleRate;
     return res;
   }
 
@@ -1379,8 +1384,28 @@ PA.providers.monochrome = (function () {
   var TIER = 'lossless';
   var COOLDOWN_MS = 300000;
 
+  function getSessionToken() {
+    var raw = String(PA.config.get('monochrome_session', PA.DEFAULTS.monochrome_session) || '').trim();
+    if (!raw) return '';
+    // Accept pasted JSON {"session":"...","expires":...} from localStorage
+    if (raw.charAt(0) === '{') {
+      try {
+        var parsed = JSON.parse(raw);
+        if (parsed && parsed.session) return String(parsed.session).trim();
+      } catch (_e) {}
+    }
+    // Accept ?s=TOKEN or s=TOKEN
+    var m = raw.match(/(?:^|[?&])s=([^&\s]+)/);
+    if (m) return decodeURIComponent(m[1]).trim();
+    return raw.replace(/^["']|["']$/g, '').trim();
+  }
+
   function getUrls() {
-    return PA.config.getUrlList('monochrome_urls', PA.DEFAULTS.monochrome_urls);
+    var list = PA.config.getUrlList('monochrome_urls', PA.DEFAULTS.monochrome_urls);
+    if (!list.length && getSessionToken()) {
+      return ['https://apiv2.monochrome.st'];
+    }
+    return list;
   }
 
   function isEnabled() {
@@ -1432,6 +1457,12 @@ PA.providers.monochrome = (function () {
     if (!out.length && item.artist) {
       var single = (typeof item.artist === 'object') ? (item.artist.name || '') : String(item.artist || '');
       if (single) out.push(single);
+    }
+    if (!out.length && Array.isArray(item.artistNames)) {
+      for (var k = 0; k < item.artistNames.length; k++) {
+        var an = String(item.artistNames[k] || '').trim();
+        if (an) out.push(an);
+      }
     }
     if (!out.length && item.artistName) {
       out.push(String(item.artistName));
@@ -1513,6 +1544,12 @@ PA.providers.monochrome = (function () {
         if (sr > 0 && sr < 1000) sr = Math.round(sr * 1000);
         if (sr >= 8000 && sr <= 768000) probe.sampleRate = sr;
       }
+    }
+    if (probe.isLossless && probe.format === 'flac' && (!probe.sampleRate || !probe.bitDepth)) {
+      var refDur = Number(track.durationMs || (cand && cand.durationMs) || 0);
+      var estBps = (probe.sizeBytes > 0 && refDur > 0) ? (probe.sizeBytes * 8000 / refDur) : 0;
+      if (!probe.sampleRate) probe.sampleRate = 44100;
+      if (!probe.bitDepth) probe.bitDepth = estBps > 1411200 ? 24 : 16;
     }
     if (!probe.durationMs && cand && cand.durationMs) {
       probe.durationMs = cand.durationMs;
@@ -1774,11 +1811,14 @@ PA.providers.monochrome = (function () {
   function resolveV2Stream(baseUrl, cand, track, opts, budget) {
     if (budget && budget.expired(700)) return null;
     var qLevel = opts.quality === 'high' ? 'high' : 'lossless';
-    var listenUrl = baseUrl + '/listen/' + encodeURIComponent(String(cand.id)) + '?' + PA.http.buildQuery({ q: qLevel });
+    var qParams = { q: qLevel };
+    var session = getSessionToken();
+    if (session) qParams.s = session;
+    var listenUrl = baseUrl + '/listen/' + encodeURIComponent(String(cand.id)) + '?' + PA.http.buildQuery(qParams);
     var res = PA.http.get(listenUrl, {
       followRedirects: false,
       timeoutMs: 3800,
-      headers: { Accept: 'application/json' }
+      headers: { Range: 'bytes=0-63', Accept: '*/*' }
     }, budget);
 
     if (res.error === 'budget-exhausted') return null;
@@ -1794,7 +1834,7 @@ PA.providers.monochrome = (function () {
       return probeStreamUrls([loc], null, null, baseUrl, cand, track, opts, budget);
     }
 
-    if (res.ok && res.body) {
+    if ((res.ok || st === 206) && res.body) {
       var trimmed = res.body.trim();
       if (trimmed.indexOf('<MPD') >= 0) {
         return tryDashXml(trimmed, listenUrl, null, cand, track, opts);
@@ -1807,8 +1847,9 @@ PA.providers.monochrome = (function () {
           return null;
         }
       }
-      // If /listen returned raw audio bytes directly
-      return probeStreamUrls([listenUrl], null, null, baseUrl, cand, track, opts, budget);
+      // /listen returned raw audio bytes directly (206 Partial Content or 200)
+      var probe = PA.media.probeAudioUrl(listenUrl, null, budget);
+      return finalizeDirectProbe(probe, null, cand, track, opts);
     }
 
     return null;
@@ -2334,7 +2375,9 @@ PA.providers.meting = (function () {
         artist: artists[0] || '',
         artists: artists,
         durationMs: normalizeDurationMs(item),
-        isrc: item.isrc ? String(item.isrc).trim().toUpperCase() : ''
+        isrc: item.isrc ? String(item.isrc).trim().toUpperCase() : '',
+        hr: item.hr && typeof item.hr === 'object' ? { br: Number(item.hr.br || 0), size: Number(item.hr.size || 0), sr: Number(item.hr.sr || 0) } : null,
+        sq: item.sq && typeof item.sq === 'object' ? { br: Number(item.sq.br || 0), size: Number(item.sq.size || 0), sr: Number(item.sq.sr || 0) } : null
       });
     }
     return out;
@@ -2531,6 +2574,21 @@ PA.providers.meting = (function () {
       if (PA.media.isLikelyPreviewBySize(probe, refDurMs)) {
         PA.config.log('Meting rejected VIP/preview clip (size=' + probe.sizeBytes + 'B for ' + Math.round(refDurMs / 1000) + 's)');
         continue;
+      }
+
+      // Fill accurate sampleRate & bitDepth when Android UTF-8 decoding prevented binary STREAMINFO parsing
+      if (probe.format === 'flac' && (!probe.sampleRate || !probe.bitDepth)) {
+        var estBps = (probe.sizeBytes > 0 && refDurMs > 0) ? (probe.sizeBytes * 8000 / refDurMs) : 0;
+        if (best.hr && best.hr.size > 0 && probe.sizeBytes > 0 && Math.abs(probe.sizeBytes - best.hr.size) / best.hr.size < 0.03) {
+          if (!probe.sampleRate) probe.sampleRate = best.hr.sr || 96000;
+          if (!probe.bitDepth) probe.bitDepth = 24;
+        } else if (best.sq) {
+          if (!probe.sampleRate) probe.sampleRate = best.sq.sr || 44100;
+          if (!probe.bitDepth) probe.bitDepth = (best.sq.br > 1411200 || estBps > 1411200) ? 24 : 16;
+        } else {
+          if (!probe.sampleRate) probe.sampleRate = 44100;
+          if (!probe.bitDepth) probe.bitDepth = estBps > 1411200 ? 24 : 16;
+        }
       }
 
       return {
@@ -3655,6 +3713,7 @@ PA.coordinator = (function () {
       if (
         key === 'clear_cache' ||
         key.indexOf('_url') >= 0 ||
+        key.indexOf('monochrome_') === 0 ||
         key.indexOf('subsonic_') === 0 ||
         key.indexOf('enable_') === 0
       ) {

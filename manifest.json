@@ -1,8 +1,8 @@
 {
   "id": "io.github.choningodev.perfectaudio",
   "name": "Perfect Audio",
-  "version": "1.0.2",
-  "versionCode": 3,
+  "version": "1.0.3",
+  "versionCode": 4,
   "apiVersion": 1,
   "minAppVersion": "1.0.0",
   "author": "choningo_dev",
@@ -50,7 +50,14 @@
       "key": "monochrome_urls",
       "type": "text",
       "label": "Monochrome / HiFi URLs",
-      "description": "Comma-separated HiFi API or Monochrome base URLs (leave blank if unused)",
+      "description": "Comma-separated HiFi API or Monochrome base URLs (auto-uses apiv2.monochrome.st if Session Token is set)",
+      "default": ""
+    },
+    {
+      "key": "monochrome_session",
+      "type": "secret",
+      "label": "Monochrome Session Token (?s=)",
+      "description": "Paste playback-session token (or JSON) from monochrome.st localStorage to unlock Monochrome streams",
       "default": ""
     },
     {
