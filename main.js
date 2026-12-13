@@ -7,7 +7,7 @@
   // ===== BEGIN src/00-config-budget.js =====
 // 00-config-budget.js — Settings, hook deadline budgets, persistent cooldowns & short-TTL cache
 
-PA.VERSION = '1.0.6';
+PA.VERSION = '1.0.7';
 PA.USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 PA.DEFAULTS = {
@@ -679,7 +679,7 @@ PA.matching = (function () {
     var s = String(str || '');
     if (typeof s.normalize === 'function') {
       try {
-        s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+        s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').normalize('NFC');
       } catch (_e) {}
     }
     return s;
@@ -940,6 +940,110 @@ PA.matching = (function () {
     return out;
   }
 
+  function hasNonLatin(str) {
+    return /[\u0400-\u04ff\u3040-\u30ff\u3130-\u318f\u3400-\u9fff\uac00-\ud7af]/.test(String(str || ''));
+  }
+
+  function resolveGlobalMetadata(track, budget) {
+    if (!track) return null;
+    if (!hasNonLatin(track.title) && !hasNonLatin(track.artist)) return null;
+
+    var cacheKey = track.id || (normalizeText(track.artist || '') + '|' + normalizeText(track.title || ''));
+    var cached = PA.store.cacheGet('global_meta', cacheKey);
+    if (cached) {
+      if (cached.miss) return null;
+      return Object.assign({}, track, {
+        title: cached.title || track.title,
+        artist: cached.artist || track.artist,
+        artists: cached.artist ? [cached.artist] : (track.artists || []),
+        isrc: cached.isrc || track.isrc || '',
+        durationMs: track.durationMs || cached.durationMs || 0
+      });
+    }
+
+    if (budget && budget.expired(1800)) return null;
+
+    var isrc = String(track.isrc || '').trim().toUpperCase();
+
+    // 1. If ISRC is missing, look up official ISRC via MusicBrainz
+    if (!isrc) {
+      var q = buildSearchQuery(track);
+      if (q && (!budget || !budget.expired(1500))) {
+        var mbUrl = 'https://musicbrainz.org/ws/2/recording?' + PA.http.buildQuery({
+          query: q,
+          fmt: 'json',
+          limit: 5
+        });
+        var mbRes = PA.http.getJson(mbUrl, {
+          timeoutMs: 2200,
+          headers: { 'User-Agent': 'PerfectAudio/' + (PA.VERSION || '1.0') + ' (https://github.com/choningo/perfect-audio-orpheon-extension)' }
+        }, budget);
+        if (mbRes.ok && mbRes.data && Array.isArray(mbRes.data.recordings)) {
+          var mbCands = [];
+          for (var i = 0; i < mbRes.data.recordings.length; i++) {
+            var rec = mbRes.data.recordings[i];
+            if (!rec || !Array.isArray(rec.isrcs) || !rec.isrcs.length) continue;
+            var ac = Array.isArray(rec['artist-credit']) ? rec['artist-credit'] : [];
+            var artists = [];
+            for (var a = 0; a < ac.length; a++) {
+              var an = (ac[a] && (ac[a].name || (ac[a].artist && ac[a].artist.name))) || '';
+              if (an) artists.push(String(an));
+            }
+            mbCands.push({
+              title: rec.title || '',
+              artist: artists[0] || '',
+              artists: artists,
+              durationMs: Number(rec.length || 0),
+              isrc: String(rec.isrcs[0]).trim().toUpperCase()
+            });
+          }
+          var bestMb = pickBestCandidate(track, mbCands, 'stream');
+          if (bestMb && bestMb.isrc) {
+            isrc = bestMb.isrc;
+          }
+        }
+      }
+    }
+
+    if (!isrc) {
+      PA.store.cacheSet('global_meta', cacheKey, { miss: true }, 600000);
+      return null;
+    }
+
+    // 2. Look up official global/English title & artist on Deezer by ISRC
+    if (!budget || !budget.expired(1200)) {
+      var dzRes = PA.http.getJson('https://api.deezer.com/track/isrc:' + encodeURIComponent(isrc), { timeoutMs: 1800 }, budget);
+      if (dzRes.ok && dzRes.data && dzRes.data.title) {
+        var enTitle = String(dzRes.data.title).trim();
+        var enArtist = (dzRes.data.artist && dzRes.data.artist.name) ? String(dzRes.data.artist.name).trim() : (track.artist || '');
+        var enDur = dzRes.data.duration ? Number(dzRes.data.duration) * 1000 : 0;
+        if (enTitle && durationMatches(track.durationMs, enDur, 'stream')) {
+          var meta = {
+            title: enTitle,
+            artist: enArtist,
+            isrc: isrc,
+            durationMs: track.durationMs || enDur
+          };
+          PA.store.cacheSet('global_meta', cacheKey, meta, 604800000);
+          PA.config.log('Global title: "' + (track.title || '') + '" -> "' + enTitle + ' - ' + enArtist + '" (ISRC ' + isrc + ')');
+          return Object.assign({}, track, {
+            title: enTitle,
+            artist: enArtist,
+            artists: enArtist ? [enArtist] : (track.artists || []),
+            isrc: isrc,
+            durationMs: meta.durationMs
+          });
+        }
+      }
+    }
+
+    // Even if Deezer didn't return an English title, return the ISRC-enriched track
+    if (!track.isrc && isrc) {
+      return Object.assign({}, track, { isrc: isrc });
+    }
+    return null;
+  }
+
   return {
     normalizeText: normalizeText,
     stripFeatured: stripFeatured,
@@ -951,6 +1055,8 @@ PA.matching = (function () {
     scoreCandidate: scoreCandidate,
     pickBestCandidate: pickBestCandidate,
     buildSearchQuery: buildSearchQuery,
+    hasNonLatin: hasNonLatin,
+    resolveGlobalMetadata: resolveGlobalMetadata,
     enrichTrack: enrichTrack
   };
 })();
@@ -1865,6 +1971,30 @@ PA.providers.monochrome = (function () {
         if (!hadValidResponse && shouldCooldownHttp(v2Res)) {
           PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(v2Res));
           return null;
+        }
+      }
+    }
+
+    // Cross-language retry: for Korean/Japanese/Chinese titles that missed on Monochrome,
+    // resolve official global/English title via ISRC (MusicBrainz -> Deezer) and search once more.
+    if (
+      hadValidResponse &&
+      (PA.matching.hasNonLatin(track.title) || PA.matching.hasNonLatin(track.artist)) &&
+      (!budget || !budget.expired(1800))
+    ) {
+      var altTrack = PA.matching.resolveGlobalMetadata(track, budget);
+      if (altTrack) {
+        var altQ = PA.matching.buildSearchQuery(altTrack);
+        if (altQ && altQ.toLowerCase() !== String(q || '').toLowerCase() && (!budget || !budget.expired(900))) {
+          var isV2 = isKnownV2Host(baseUrl) || PA.store.cacheGet('mono_dialect', baseUrl) === 'v2';
+          var altUrl = isV2
+            ? (baseUrl + '/default/search/tracks?' + PA.http.buildQuery({ q: altQ }))
+            : (baseUrl + '/search/?' + PA.http.buildQuery({ s: altQ }));
+          var altRes = PA.http.getJson(altUrl, { timeoutMs: 2800 }, budget);
+          if (altRes.ok && altRes.data) {
+            var altBest = PA.matching.pickBestCandidate(altTrack, normalizeCandidates(altRes.data), mode);
+            if (altBest) return { dialect: isV2 ? 'v2' : 'hifi', cand: altBest };
+          }
         }
       }
     }
