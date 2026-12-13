@@ -1,0 +1,116 @@
+{
+  "id": "io.github.choningodev.perfectaudio",
+  "name": "Perfect Audio",
+  "version": "1.0.2",
+  "versionCode": 3,
+  "apiVersion": 1,
+  "minAppVersion": "1.0.0",
+  "author": "choningo_dev",
+  "homepage": "https://github.com/choningo/perfect-audio-orpheon-extension",
+  "description": "Multi-source lossless FLAC & 320k studio audio extension for Orpheon with Monochrome/HiFi, Qobuz/Addon Bridge, Meting, JioSaavn, QQ Music, and optional Subsonic/Piped slots.",
+  "category": "audio",
+  "tags": ["lossless", "flac", "hi-res", "monochrome", "audio-source"],
+  "main": "main.js",
+  "icon": "icon.png",
+  "actions": [
+    { "name": "audio.source", "why": "Streams matched lossless and studio audio tracks" },
+    { "name": "download.source", "why": "Provides verified FLAC and AAC tracks for offline downloads" },
+    { "name": "settings.page", "why": "Configures quality tiers and custom provider URLs" },
+    { "name": "storage", "why": "Caches ISRC matches and provider cooldowns locally" },
+    { "name": "network", "hosts": ["*"], "why": "Connects to configured audio providers and custom bridge URLs" }
+  ],
+  "settings": [
+    {
+      "key": "playback_quality",
+      "type": "choice",
+      "label": "Streaming quality",
+      "options": ["Hi-Res FLAC", "CD FLAC", "High (320k)"],
+      "default": "CD FLAC",
+      "section": "playback",
+      "role": "quality",
+      "perNetwork": true
+    },
+    {
+      "key": "download_quality",
+      "type": "choice",
+      "label": "Download format",
+      "options": ["Hi-Res FLAC", "CD FLAC", "High (320k)"],
+      "default": "CD FLAC",
+      "section": "downloads",
+      "role": "quality"
+    },
+    {
+      "key": "strict_lossless",
+      "type": "toggle",
+      "label": "Strict lossless only",
+      "description": "Disable 320k AAC/MP3 fallback when FLAC is unavailable",
+      "default": false
+    },
+    {
+      "key": "monochrome_urls",
+      "type": "text",
+      "label": "Monochrome / HiFi URLs",
+      "description": "Comma-separated HiFi API or Monochrome base URLs (leave blank if unused)",
+      "default": ""
+    },
+    {
+      "key": "qobuz_bridge_urls",
+      "type": "text",
+      "label": "Qobuz / Addon Bridge URLs",
+      "description": "Comma-separated Qobuz or BitChord/Worker addon base URLs (leave blank if unused)",
+      "default": ""
+    },
+    {
+      "key": "meting_urls",
+      "type": "text",
+      "label": "Meting (NetEase) URLs",
+      "description": "Comma-separated Meting API base URLs",
+      "default": "https://api.qijieya.cn/meting/"
+    },
+    {
+      "key": "enable_jiosaavn",
+      "type": "toggle",
+      "label": "Enable JioSaavn (320k AAC)",
+      "description": "Primary free studio fallback when lossless is unavailable",
+      "default": true
+    },
+    {
+      "key": "enable_qqmusic",
+      "type": "toggle",
+      "label": "Enable QQ Music (Free Studio)",
+      "description": "Secondary studio fallback (skips VIP/30s previews automatically)",
+      "default": true
+    },
+    {
+      "key": "subsonic_url",
+      "type": "text",
+      "label": "Subsonic / Navidrome URL (Optional)",
+      "description": "Your personal HTTPS server URL (checked first if configured)",
+      "default": ""
+    },
+    {
+      "key": "subsonic_user",
+      "type": "text",
+      "label": "Subsonic Username (Optional)",
+      "default": ""
+    },
+    {
+      "key": "subsonic_password",
+      "type": "secret",
+      "label": "Subsonic Password / Token (Optional)",
+      "default": ""
+    },
+    {
+      "key": "piped_urls",
+      "type": "text",
+      "label": "Piped / Invidious URLs (Optional)",
+      "description": "Comma-separated last-resort YouTube audio instance URLs",
+      "default": ""
+    },
+    {
+      "key": "clear_cache",
+      "type": "button",
+      "label": "Clear cache & reset cooldowns"
+    }
+  ]
+}

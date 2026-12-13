@@ -1,0 +1,13 @@
+# Local development & research files (kept locally, not pushed to GitHub)
+src/
+scripts/
+tests/
+ORPHEON_EXTENSION_GUIDE.md
+EXTENSION_DESIGN_SPEC.md
+extension.zip
+
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+node_modules/

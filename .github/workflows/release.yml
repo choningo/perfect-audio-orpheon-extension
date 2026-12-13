@@ -1,0 +1,56 @@
+name: Release Extension
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag & build deterministic extension.zip
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, sys, zipfile
+
+          tag = os.environ["GITHUB_REF_NAME"].lstrip("v")
+          m = json.load(open("manifest.json", encoding="utf-8"))
+          if tag != m["version"]:
+              sys.exit(f"Tag {tag} does not match manifest.json version {m['version']}")
+
+          names = ["manifest.json", m.get("main", "main.js")]
+          if m.get("icon"):
+              names.append(m["icon"])
+          for extra in ["icon.png", "LICENSE", "LICENSE.txt", "README.md"]:
+              if os.path.isfile(extra) and extra not in names:
+                  names.append(extra)
+
+          with zipfile.ZipFile("extension.zip", "w", zipfile.ZIP_DEFLATED) as z:
+              for name in names:
+                  if not os.path.isfile(name):
+                      sys.exit(f"Missing required file: {name}")
+                  info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  info.external_attr = 0o644 << 16
+                  with open(name, "rb") as f:
+                      z.writestr(info, f.read())
+
+          data = open("extension.zip", "rb").read()
+          print(f"Packed extension.zip ({len(names)} files, {len(data):,} bytes, sha256 {hashlib.sha256(data).hexdigest()})")
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" extension.zip \
+            --title "Perfect Audio $GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag
