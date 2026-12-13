@@ -7,7 +7,7 @@
   // ===== BEGIN src/00-config-budget.js =====
 // 00-config-budget.js — Settings, hook deadline budgets, persistent cooldowns & short-TTL cache
 
-PA.VERSION = '1.0.5';
+PA.VERSION = '1.0.6';
 PA.USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 PA.DEFAULTS = {
@@ -1101,14 +1101,9 @@ PA.media = (function () {
     return cl > 1024 ? cl : 0;
   }
 
-  function probeAudioUrl(url, extraHeaders, budget) {
-    if (!url || !/^https?:\/\//i.test(String(url))) {
-      return { ok: false, reason: 'invalid-url' };
-    }
-    var hdrs = Object.assign({ Range: 'bytes=0-63' }, extraHeaders || {});
-    var res = PA.http.get(url, { headers: hdrs, timeoutMs: 3200, maxRedirects: 3 }, budget);
-    if (!res.ok && res.status !== 206) {
-      return { ok: false, status: res.status, reason: res.error || ('http-' + res.status) };
+  function probeFromResponse(res, url, extraHeaders) {
+    if (!res || (!res.ok && res.status !== 206)) {
+      return { ok: false, status: res ? res.status : 0, reason: (res && res.error) || ('http-' + (res ? res.status : 0)) };
     }
     var bytes = stringToBytes(res.body);
     var detected = detectAudioHeader(bytes, res.headers['content-type'], res.body);
@@ -1122,6 +1117,15 @@ PA.media = (function () {
       sizeBytes: parseTotalSize(res.headers),
       expiresInMs: parseExpiresInMs(res.url || url)
     }, detected);
+  }
+
+  function probeAudioUrl(url, extraHeaders, budget) {
+    if (!url || !/^https?:\/\//i.test(String(url))) {
+      return { ok: false, reason: 'invalid-url' };
+    }
+    var hdrs = Object.assign({ Range: 'bytes=0-63' }, extraHeaders || {});
+    var res = PA.http.get(url, { headers: hdrs, timeoutMs: 3200, maxRedirects: 3 }, budget);
+    return probeFromResponse(res, url, extraHeaders);
   }
 
   function normalizeDashManifest(mpdXml, baseUrl) {
@@ -1232,6 +1236,7 @@ PA.media = (function () {
   return {
     parseFlacStreamInfo: parseFlacStreamInfo,
     detectAudioHeader: detectAudioHeader,
+    probeFromResponse: probeFromResponse,
     probeAudioUrl: probeAudioUrl,
     isLikelyPreviewBySize: isLikelyPreviewBySize,
     normalizeDashManifest: normalizeDashManifest,
@@ -1431,6 +1436,22 @@ PA.providers.monochrome = (function () {
   var NAME = 'Monochrome';
   var TIER = 'lossless';
   var COOLDOWN_MS = 300000;
+  var SOFT_COOLDOWN_MS = 20000;
+
+  function isKnownV2Host(baseUrl) {
+    var u = String(baseUrl || '').toLowerCase();
+    return u.indexOf('apiv2.monochrome.st') >= 0 || u.indexOf('apiv2n2.monochrome.st') >= 0 || u.indexOf('senl.monochrome.st') >= 0;
+  }
+
+  function needsIsrc() {
+    var urls = getUrls();
+    for (var i = 0; i < urls.length; i++) {
+      if (!isKnownV2Host(urls[i]) && PA.store.cacheGet('mono_dialect', urls[i]) !== 'v2') {
+        return true;
+      }
+    }
+    return false;
+  }
 
   function parseSessionInfo() {
     var raw = String(PA.config.get('monochrome_session', PA.DEFAULTS.monochrome_session) || '').trim();
@@ -1789,7 +1810,7 @@ PA.providers.monochrome = (function () {
   }
 
   function searchHost(baseUrl, track, mode, budget) {
-    var knownV2 = PA.store.cacheGet('mono_dialect', baseUrl) === 'v2';
+    var knownV2 = isKnownV2Host(baseUrl) || PA.store.cacheGet('mono_dialect', baseUrl) === 'v2';
     var hifiUnsupported = false;
     var hadValidResponse = false;
     var lastErrorRes = null;
@@ -1897,20 +1918,25 @@ PA.providers.monochrome = (function () {
     var listenUrl = baseUrl + '/listen/' + encodeURIComponent(String(cand.id)) + '?' + PA.http.buildQuery(qParams);
     var res = PA.http.get(listenUrl, {
       followRedirects: false,
-      timeoutMs: 3800,
+      timeoutMs: 6000,
       headers: { Range: 'bytes=0-63', Accept: '*/*' }
     }, budget);
 
-    if (res.error === 'budget-exhausted') return null;
+    if (res.error === 'budget-exhausted') {
+      PA.config.log('Monochrome /listen skipped: budget exhausted');
+      return null;
+    }
 
     var st = Number(res.status || 0);
     if (st === 401 || st === 403) {
       if (session) markTokenExpired(session, 'http-' + st);
       PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(res));
+      PA.config.log('Monochrome /listen rejected: HTTP ' + st);
       return null;
     }
     if (st === 404 || st === 429 || st >= 500 || st === 0) {
-      PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(res));
+      PA.store.markCooldown(hostCooldownKey(baseUrl), SOFT_COOLDOWN_MS, cooldownReason(res));
+      PA.config.log('Monochrome /listen failed (' + cooldownReason(res) + '); 20s cooldown');
       return null;
     }
 
@@ -1932,11 +1958,16 @@ PA.providers.monochrome = (function () {
           return null;
         }
       }
-      // /listen returned raw audio bytes directly (206 Partial Content or 200)
-      var probe = PA.media.probeAudioUrl(listenUrl, null, budget);
-      return finalizeDirectProbe(probe, null, cand, track, opts);
+      // /listen already returned the first 64 audio bytes (206/200) — probe directly without a 2nd request!
+      var probe = PA.media.probeFromResponse(res, listenUrl, null);
+      var verified = finalizeDirectProbe(probe, null, cand, track, opts);
+      if (!verified) {
+        PA.config.log('Monochrome /listen probe rejected (' + (probe && probe.reason ? probe.reason : 'duration/quality') + ')');
+      }
+      return verified;
     }
 
+    PA.config.log('Monochrome /listen empty body (HTTP ' + st + ')');
     return null;
   }
 
@@ -2005,7 +2036,7 @@ PA.providers.monochrome = (function () {
       if (PA.store.isCoolingDown(hostCooldownKey(baseUrl))) continue;
       allCooling = false;
 
-      var knownV2 = PA.store.cacheGet('mono_dialect', baseUrl) === 'v2';
+      var knownV2 = isKnownV2Host(baseUrl) || PA.store.cacheGet('mono_dialect', baseUrl) === 'v2';
       var endpoints = knownV2
         ? ['/default/search/tracks?' + PA.http.buildQuery({ q: 'daft punk' })]
         : ['/search/?' + PA.http.buildQuery({ s: 'daft punk' }), '/default/search/tracks?' + PA.http.buildQuery({ q: 'daft punk' })];
@@ -2039,6 +2070,7 @@ PA.providers.monochrome = (function () {
     name: NAME,
     tier: TIER,
     isEnabled: isEnabled,
+    needsIsrc: needsIsrc,
     isTokenExpired: isTokenExpired,
     resolve: resolve,
     checkHealth: checkHealth
@@ -3627,7 +3659,11 @@ PA.coordinator = (function () {
 
     var orderedActive = getActiveProviders(PA.config.getSourceOrder());
     var eligible = filterProvidersForQuality(orderedActive, quality, strictLossless);
-    var needsIsrc = eligible.some(function (p) { return p.key === 'monochrome' || p.key === 'qobuz_bridge'; });
+    var needsIsrc = eligible.some(function (p) {
+      if (p.key === 'qobuz_bridge') return true;
+      if (p.key === 'monochrome') return typeof p.needsIsrc === 'function' ? p.needsIsrc() : true;
+      return false;
+    });
     var enriched = needsIsrc ? PA.matching.enrichTrack(track, budget) : track;
     var wantLossless = quality !== 'high';
     var trace = [];
@@ -3716,7 +3752,11 @@ PA.coordinator = (function () {
 
     var orderedActive = getActiveProviders(PA.config.getSourceOrder());
     var eligible = filterProvidersForQuality(orderedActive, quality, strictLossless);
-    var needsIsrc = eligible.some(function (p) { return p.key === 'monochrome' || p.key === 'qobuz_bridge'; });
+    var needsIsrc = eligible.some(function (p) {
+      if (p.key === 'qobuz_bridge') return true;
+      if (p.key === 'monochrome') return typeof p.needsIsrc === 'function' ? p.needsIsrc() : true;
+      return false;
+    });
     var enriched = needsIsrc ? PA.matching.enrichTrack(track, budget) : track;
     var results = [];
     var seenUrls = {};
