@@ -7,7 +7,7 @@
   // ===== BEGIN src/00-config-budget.js =====
 // 00-config-budget.js — Settings, hook deadline budgets, persistent cooldowns & short-TTL cache
 
-PA.VERSION = '1.0.7';
+PA.VERSION = '1.0.8';
 PA.USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 PA.DEFAULTS = {
@@ -1562,21 +1562,23 @@ PA.providers.monochrome = (function () {
   function parseSessionInfo() {
     var raw = String(PA.config.get('monochrome_session', PA.DEFAULTS.monochrome_session) || '').trim();
     if (!raw) return { token: '', expiresAtMs: 0 };
-    // Accept pasted JSON {"session":"...","expires":...} from localStorage
-    if (raw.charAt(0) === '{') {
+    // Accept pasted JSON {"session":"...","expires":...} or {"token":"..."} from localStorage
+    var braceIdx = raw.indexOf('{');
+    if (braceIdx >= 0 && raw.lastIndexOf('}') > braceIdx) {
       try {
-        var parsed = JSON.parse(raw);
-        if (parsed && parsed.session) {
+        var parsed = JSON.parse(raw.slice(braceIdx, raw.lastIndexOf('}') + 1));
+        var tok = parsed && (parsed.session || parsed.token || parsed.s);
+        if (tok) {
           var exp = Number(parsed.expires || parsed.expiresAt || parsed.exp || 0);
           if (exp > 0 && exp < 100000000000) exp = exp * 1000;
-          return { token: String(parsed.session).trim(), expiresAtMs: exp };
+          return { token: String(tok).trim(), expiresAtMs: exp };
         }
       } catch (_e) {}
     }
     // Accept ?s=TOKEN or s=TOKEN
     var m = raw.match(/(?:^|[?&])s=([^&\s]+)/);
     if (m) return { token: decodeURIComponent(m[1]).trim(), expiresAtMs: 0 };
-    return { token: raw.replace(/^["']|["']$/g, '').trim(), expiresAtMs: 0 };
+    return { token: raw.replace(/^Bearer\s+/i, '').replace(/^["']|["']$/g, '').trim(), expiresAtMs: 0 };
   }
 
   function getSessionToken() {
@@ -1964,12 +1966,16 @@ PA.providers.monochrome = (function () {
       if (v2Res.ok) {
         hadValidResponse = true;
         if (hifiUnsupported) PA.store.cacheSet('mono_dialect', baseUrl, 'v2', 600000);
-        var v2Best = PA.matching.pickBestCandidate(track, normalizeCandidates(v2Res.data), mode);
+        var v2Cands = normalizeCandidates(v2Res.data);
+        var v2Best = PA.matching.pickBestCandidate(track, v2Cands, mode);
         if (v2Best) return { dialect: 'v2', cand: v2Best };
+        var topHint = v2Cands.length ? (v2Cands[0].title + ' - ' + v2Cands[0].artist) : 'none';
+        PA.config.log('Monochrome search miss for "' + q + '" (' + v2Cands.length + ' results, top: ' + topHint + ')');
       } else {
         lastErrorRes = v2Res;
         if (!hadValidResponse && shouldCooldownHttp(v2Res)) {
           PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(v2Res));
+          PA.config.log('Monochrome search error: ' + cooldownReason(v2Res));
           return null;
         }
       }
@@ -2112,10 +2118,12 @@ PA.providers.monochrome = (function () {
       if (sess.expiresAtMs > 0 && Date.now() >= sess.expiresAtMs) {
         markTokenExpired(sess.token, 'local-expiry');
         if (!PA.config.getUrlList('monochrome_urls', PA.DEFAULTS.monochrome_urls).length) {
+          PA.config.log('Monochrome skipped: token expired (local timestamp)');
           return null;
         }
       } else if (PA.store.cacheGet('mono_expired', tokenFingerprint(sess.token))) {
         if (!PA.config.getUrlList('monochrome_urls', PA.DEFAULTS.monochrome_urls).length) {
+          PA.config.log('Monochrome skipped: token previously marked expired (update token or clear cache)');
           return null;
         }
       }
@@ -2124,7 +2132,11 @@ PA.providers.monochrome = (function () {
     for (var i = 0; i < urls.length; i++) {
       if (budget && budget.expired(800)) break;
       var baseUrl = urls[i];
-      if (PA.store.isCoolingDown(hostCooldownKey(baseUrl))) continue;
+      if (PA.store.isCoolingDown(hostCooldownKey(baseUrl))) {
+        var cd = PA.store.getCooldownInfo(hostCooldownKey(baseUrl));
+        PA.config.log('Monochrome skipped: cooling down (' + (cd ? cd.reason : 'recent-error') + ')');
+        continue;
+      }
 
       var searchHit = searchHost(baseUrl, track, opts.mode || 'stream', budget);
       if (!searchHit || !searchHit.cand) continue;
@@ -2195,6 +2207,62 @@ PA.providers.monochrome = (function () {
     return { ok: false, detail: lastDetail };
   }
 
+  function verifyToken() {
+    var info = parseSessionInfo();
+    if (!info.token) {
+      PA.config.notify('No Monochrome session token is set.');
+      PA.config.log('Token test: no monochrome_session configured');
+      return { ok: false, reason: 'missing' };
+    }
+    if (info.expiresAtMs > 0 && Date.now() >= info.expiresAtMs) {
+      PA.config.notify('Monochrome token EXPIRED (timestamp passed). Paste a new token.');
+      PA.config.log('Token test: expired by local timestamp');
+      return { ok: false, reason: 'local-expiry' };
+    }
+
+    PA.store.clearAll();
+    var urls = getUrls();
+    var baseUrl = urls.length ? urls[0] : 'https://apiv2.monochrome.st';
+    var testUrl = baseUrl + '/listen/154014286732070912?' + PA.http.buildQuery({ q: 'lossless', s: info.token });
+    var budget = PA.budget.create(4500);
+    var res = PA.http.get(testUrl, {
+      followRedirects: false,
+      timeoutMs: 4000,
+      headers: { Range: 'bytes=0-63', Accept: '*/*' }
+    }, budget);
+
+    var st = Number(res.status || 0);
+    if (st === 401 || st === 403) {
+      var errHint = '';
+      try {
+        var j = JSON.parse(res.body || '{}');
+        if (j && j.error) errHint = ' - ' + String(j.error);
+      } catch (_e) {}
+      markTokenExpired(info.token, 'http-' + st);
+      PA.config.notify('Monochrome token INVALID/EXPIRED (HTTP ' + st + errHint + ')');
+      PA.config.log('Token test FAILED: HTTP ' + st + errHint);
+      return { ok: false, status: st, reason: 'expired' };
+    }
+
+    if (st === 200 || st === 206 || (st >= 300 && st < 400 && res.headers && res.headers.location)) {
+      var probe = (st >= 300 && st < 400) ? { ok: true, format: 'redirect' } : PA.media.probeFromResponse(res, testUrl, null);
+      if (probe && probe.ok) {
+        var fmt = String(probe.format || 'audio').toUpperCase();
+        PA.config.notify('Monochrome token is VALID! (' + fmt + ' stream OK)');
+        PA.config.log('Token test PASSED: HTTP ' + st + ' (' + fmt + ')');
+        return { ok: true, status: st, format: probe.format };
+      }
+      PA.config.notify('Monochrome returned HTTP ' + st + ' but non-audio payload.');
+      PA.config.log('Token test WARN: HTTP ' + st + ' non-audio payload');
+      return { ok: false, status: st, reason: 'non-audio' };
+    }
+
+    var reason = cooldownReason(res);
+    PA.config.notify('Monochrome test failed (' + reason + ')');
+    PA.config.log('Token test FAILED: ' + reason);
+    return { ok: false, status: st, reason: reason };
+  }
+
   return {
     key: KEY,
     name: NAME,
@@ -2202,6 +2270,7 @@ PA.providers.monochrome = (function () {
     isEnabled: isEnabled,
     needsIsrc: needsIsrc,
     isTokenExpired: isTokenExpired,
+    verifyToken: verifyToken,
     resolve: resolve,
     checkHealth: checkHealth
   };
@@ -3994,6 +4063,12 @@ PA.coordinator = (function () {
   if (typeof myspoti.on === 'function') {
     myspoti.on('setting', function (ev) {
       var key = ev && ev.key ? String(ev.key) : '';
+      if (key === 'check_monochrome_token') {
+        if (PA.providers.monochrome && typeof PA.providers.monochrome.verifyToken === 'function') {
+          PA.providers.monochrome.verifyToken();
+        }
+        return;
+      }
       if (
         key === 'clear_cache' ||
         key === 'source_order' ||

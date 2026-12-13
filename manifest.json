@@ -1,8 +1,8 @@
 {
   "id": "io.github.choningodev.perfectaudio",
   "name": "Perfect Audio",
-  "version": "1.0.7",
-  "versionCode": 8,
+  "version": "1.0.8",
+  "versionCode": 9,
   "apiVersion": 1,
   "author": "choningo_dev",
   "homepage": "https://github.com/choningo/perfect-audio-orpheon-extension",
@@ -73,6 +73,12 @@
       "label": "Monochrome Session Token (?s=)",
       "description": "Paste playback-session token (or JSON) from monochrome.st localStorage to unlock Monochrome streams",
       "default": ""
+    },
+    {
+      "key": "check_monochrome_token",
+      "type": "button",
+      "label": "Test Monochrome session token",
+      "description": "Tests your saved token live against apiv2.monochrome.st and alerts if valid or expired"
     },
     {
       "key": "qobuz_bridge_urls",
