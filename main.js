@@ -7,7 +7,7 @@
   // ===== BEGIN src/00-config-budget.js =====
 // 00-config-budget.js — Settings, hook deadline budgets, persistent cooldowns & short-TTL cache
 
-PA.VERSION = '1.0.8';
+PA.VERSION = '1.0.9';
 PA.USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 PA.DEFAULTS = {
@@ -1960,13 +1960,14 @@ PA.providers.monochrome = (function () {
       }
     }
 
+    var v2Cands = [];
     if (q && (!budget || !budget.expired(800))) {
-      var v2Url = baseUrl + '/default/search/tracks?' + PA.http.buildQuery({ q: q });
-      var v2Res = PA.http.getJson(v2Url, { timeoutMs: 3200 }, budget);
+      var v2Url = baseUrl + '/catalog/search/tracks?' + PA.http.buildQuery({ q: q });
+      var v2Res = PA.http.getJson(v2Url, { timeoutMs: 4200 }, budget);
       if (v2Res.ok) {
         hadValidResponse = true;
         if (hifiUnsupported) PA.store.cacheSet('mono_dialect', baseUrl, 'v2', 600000);
-        var v2Cands = normalizeCandidates(v2Res.data);
+        v2Cands = normalizeCandidates(v2Res.data);
         var v2Best = PA.matching.pickBestCandidate(track, v2Cands, mode);
         if (v2Best) return { dialect: 'v2', cand: v2Best };
         var topHint = v2Cands.length ? (v2Cands[0].title + ' - ' + v2Cands[0].artist) : 'none';
@@ -1982,7 +1983,8 @@ PA.providers.monochrome = (function () {
     }
 
     // Cross-language retry: for Korean/Japanese/Chinese titles that missed on Monochrome,
-    // resolve official global/English title via ISRC (MusicBrainz -> Deezer) and search once more.
+    // resolve official global/English title via ISRC (MusicBrainz -> Deezer), match against
+    // already-fetched /catalog results first (0ms), then re-search if still needed.
     if (
       hadValidResponse &&
       (PA.matching.hasNonLatin(track.title) || PA.matching.hasNonLatin(track.artist)) &&
@@ -1990,13 +1992,17 @@ PA.providers.monochrome = (function () {
     ) {
       var altTrack = PA.matching.resolveGlobalMetadata(track, budget);
       if (altTrack) {
+        var isV2 = isKnownV2Host(baseUrl) || PA.store.cacheGet('mono_dialect', baseUrl) === 'v2';
+        if (v2Cands.length > 0) {
+          var inPlaceBest = PA.matching.pickBestCandidate(altTrack, v2Cands, mode);
+          if (inPlaceBest) return { dialect: isV2 ? 'v2' : 'hifi', cand: inPlaceBest };
+        }
         var altQ = PA.matching.buildSearchQuery(altTrack);
         if (altQ && altQ.toLowerCase() !== String(q || '').toLowerCase() && (!budget || !budget.expired(900))) {
-          var isV2 = isKnownV2Host(baseUrl) || PA.store.cacheGet('mono_dialect', baseUrl) === 'v2';
           var altUrl = isV2
-            ? (baseUrl + '/default/search/tracks?' + PA.http.buildQuery({ q: altQ }))
+            ? (baseUrl + '/catalog/search/tracks?' + PA.http.buildQuery({ q: altQ }))
             : (baseUrl + '/search/?' + PA.http.buildQuery({ s: altQ }));
-          var altRes = PA.http.getJson(altUrl, { timeoutMs: 2800 }, budget);
+          var altRes = PA.http.getJson(altUrl, { timeoutMs: 3200 }, budget);
           if (altRes.ok && altRes.data) {
             var altBest = PA.matching.pickBestCandidate(altTrack, normalizeCandidates(altRes.data), mode);
             if (altBest) return { dialect: isV2 ? 'v2' : 'hifi', cand: altBest };
@@ -2180,14 +2186,14 @@ PA.providers.monochrome = (function () {
 
       var knownV2 = isKnownV2Host(baseUrl) || PA.store.cacheGet('mono_dialect', baseUrl) === 'v2';
       var endpoints = knownV2
-        ? ['/default/search/tracks?' + PA.http.buildQuery({ q: 'daft punk' })]
-        : ['/search/?' + PA.http.buildQuery({ s: 'daft punk' }), '/default/search/tracks?' + PA.http.buildQuery({ q: 'daft punk' })];
+        ? ['/catalog/search/tracks?' + PA.http.buildQuery({ q: 'daft punk' })]
+        : ['/search/?' + PA.http.buildQuery({ s: 'daft punk' }), '/catalog/search/tracks?' + PA.http.buildQuery({ q: 'daft punk' })];
 
       for (var j = 0; j < endpoints.length; j++) {
         if (budget && budget.expired(500)) break;
         var res = PA.http.getJson(baseUrl + endpoints[j], { timeoutMs: 1800 }, budget);
         if (res.ok && res.data) {
-          if (endpoints[j].indexOf('/default/') === 0 && j > 0) {
+          if (endpoints[j].indexOf('/catalog/') === 0 && j > 0) {
             PA.store.cacheSet('mono_dialect', baseUrl, 'v2', 600000);
           }
           return { ok: true, detail: baseUrl };
