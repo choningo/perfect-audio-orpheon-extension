@@ -1,10 +1,9 @@
 {
   "id": "io.github.choningodev.perfectaudio",
   "name": "Perfect Audio",
-  "version": "1.0.3",
-  "versionCode": 4,
+  "version": "1.0.4",
+  "versionCode": 5,
   "apiVersion": 1,
-  "minAppVersion": "1.0.0",
   "author": "choningo_dev",
   "homepage": "https://github.com/choningo/perfect-audio-orpheon-extension",
   "description": "Multi-source lossless FLAC & 320k studio audio extension for Orpheon with Monochrome/HiFi, Qobuz/Addon Bridge, Meting, JioSaavn, QQ Music, and optional Subsonic/Piped slots.",
