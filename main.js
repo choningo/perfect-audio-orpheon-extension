@@ -7,7 +7,7 @@
   // ===== BEGIN src/00-config-budget.js =====
 // 00-config-budget.js — Settings, hook deadline budgets, persistent cooldowns & short-TTL cache
 
-PA.VERSION = '1.0.10';
+PA.VERSION = '1.0.11';
 PA.USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 
 PA.DEFAULTS = {
@@ -1542,7 +1542,7 @@ PA.providers.monochrome = (function () {
   var NAME = 'Monochrome';
   var TIER = 'lossless';
   var COOLDOWN_MS = 300000;
-  var SOFT_COOLDOWN_MS = 20000;
+  var SOFT_COOLDOWN_MS = 10000;
 
   function isKnownV2Host(baseUrl) {
     var u = String(baseUrl || '').toLowerCase();
@@ -1625,14 +1625,19 @@ PA.providers.monochrome = (function () {
     return 'host:' + baseUrl;
   }
 
-  function shouldCooldownHttp(res) {
-    if (!res) return true;
-    if (res.error === 'budget-exhausted') return false;
+  function applyHostCooldown(baseUrl, res) {
+    if (!res || res.error === 'budget-exhausted') return 0;
     var st = Number(res.status || 0);
-    if (st === 0) return true;
-    if (st === 401 || st === 403 || st === 404 || st === 429 || st >= 500) return true;
-    if (res.error === 'invalid-json') return true;
-    return false;
+    if (st === 401 || st === 403) {
+      PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(res));
+      return COOLDOWN_MS;
+    }
+    if (st === 429 || st >= 500) {
+      PA.store.markCooldown(hostCooldownKey(baseUrl), SOFT_COOLDOWN_MS, cooldownReason(res));
+      return SOFT_COOLDOWN_MS;
+    }
+    // Do not cooldown host on single timeout (st === 0) or single-track 404
+    return 0;
   }
 
   function cooldownReason(res) {
@@ -1934,8 +1939,7 @@ PA.providers.monochrome = (function () {
           if (iBest) return { dialect: 'hifi', cand: iBest };
         } else {
           lastErrorRes = iRes;
-          if (iRes.status !== 404 && shouldCooldownHttp(iRes)) {
-            PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(iRes));
+          if (iRes.status !== 404 && applyHostCooldown(baseUrl, iRes)) {
             return null;
           }
         }
@@ -1952,8 +1956,7 @@ PA.providers.monochrome = (function () {
           lastErrorRes = sRes;
           if (sRes.status === 404) {
             hifiUnsupported = true;
-          } else if (shouldCooldownHttp(sRes)) {
-            PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(sRes));
+          } else if (applyHostCooldown(baseUrl, sRes)) {
             return null;
           }
         }
@@ -1963,7 +1966,7 @@ PA.providers.monochrome = (function () {
     var v2Cands = [];
     if (q && (!budget || !budget.expired(800))) {
       var v2Url = baseUrl + '/catalog/search/tracks?' + PA.http.buildQuery({ q: q });
-      var v2Res = PA.http.getJson(v2Url, { timeoutMs: 4200 }, budget);
+      var v2Res = PA.http.getJson(v2Url, { timeoutMs: 6500 }, budget);
       if (v2Res.ok) {
         hadValidResponse = true;
         if (hifiUnsupported) PA.store.cacheSet('mono_dialect', baseUrl, 'v2', 600000);
@@ -1974,9 +1977,9 @@ PA.providers.monochrome = (function () {
         PA.config.log('Monochrome search miss for "' + q + '" (' + v2Cands.length + ' results, top: ' + topHint + ')');
       } else {
         lastErrorRes = v2Res;
-        if (!hadValidResponse && shouldCooldownHttp(v2Res)) {
-          PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(v2Res));
-          PA.config.log('Monochrome search error: ' + cooldownReason(v2Res));
+        if (!hadValidResponse) {
+          var cdMs = applyHostCooldown(baseUrl, v2Res);
+          PA.config.log('Monochrome search failed (' + cooldownReason(v2Res) + (cdMs ? '; ' + Math.round(cdMs / 1000) + 's cooldown' : '; no cooldown') + ')');
           return null;
         }
       }
@@ -2002,7 +2005,7 @@ PA.providers.monochrome = (function () {
           var altUrl = isV2
             ? (baseUrl + '/catalog/search/tracks?' + PA.http.buildQuery({ q: altQ }))
             : (baseUrl + '/search/?' + PA.http.buildQuery({ s: altQ }));
-          var altRes = PA.http.getJson(altUrl, { timeoutMs: 3200 }, budget);
+          var altRes = PA.http.getJson(altUrl, { timeoutMs: 5000 }, budget);
           if (altRes.ok && altRes.data) {
             var altBest = PA.matching.pickBestCandidate(altTrack, normalizeCandidates(altRes.data), mode);
             if (altBest) return { dialect: isV2 ? 'v2' : 'hifi', cand: altBest };
@@ -2011,8 +2014,8 @@ PA.providers.monochrome = (function () {
       }
     }
 
-    if (!hadValidResponse && lastErrorRes && shouldCooldownHttp(lastErrorRes)) {
-      PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(lastErrorRes));
+    if (!hadValidResponse && lastErrorRes) {
+      applyHostCooldown(baseUrl, lastErrorRes);
     }
     return null;
   }
@@ -2045,8 +2048,8 @@ PA.providers.monochrome = (function () {
       }
     }
 
-    if (!hadSuccessResponse && lastFailRes && shouldCooldownHttp(lastFailRes)) {
-      PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(lastFailRes));
+    if (!hadSuccessResponse && lastFailRes) {
+      applyHostCooldown(baseUrl, lastFailRes);
     }
     return null;
   }
@@ -2080,9 +2083,13 @@ PA.providers.monochrome = (function () {
       PA.config.log('Monochrome /listen 404 (track unavailable)');
       return null;
     }
-    if (st === 429 || st >= 500 || st === 0) {
+    if (st === 0) {
+      PA.config.log('Monochrome /listen failed (' + cooldownReason(res) + '); no cooldown');
+      return null;
+    }
+    if (st === 429 || st >= 500) {
       PA.store.markCooldown(hostCooldownKey(baseUrl), SOFT_COOLDOWN_MS, cooldownReason(res));
-      PA.config.log('Monochrome /listen failed (' + cooldownReason(res) + '); 20s cooldown');
+      PA.config.log('Monochrome /listen failed (' + cooldownReason(res) + '); 10s cooldown');
       return null;
     }
 
@@ -2203,8 +2210,7 @@ PA.providers.monochrome = (function () {
           return { ok: true, detail: baseUrl };
         }
         lastDetail = res.error || ('HTTP ' + res.status);
-        if (res.status !== 404 && shouldCooldownHttp(res)) {
-          PA.store.markCooldown(hostCooldownKey(baseUrl), COOLDOWN_MS, cooldownReason(res));
+        if (res.status !== 404 && applyHostCooldown(baseUrl, res)) {
           break;
         }
         if (j === endpoints.length - 1 && res.status === 404) {
